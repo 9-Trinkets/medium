@@ -98,7 +98,7 @@ fn daemon_is_responsive(cmd_socket: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::daemon_is_responsive;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;

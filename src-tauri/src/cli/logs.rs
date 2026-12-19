@@ -87,7 +87,7 @@ fn matches_filter(line: &str, filter: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     use super::matches_filter;
 
     #[test]

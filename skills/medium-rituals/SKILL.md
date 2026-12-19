@@ -145,6 +145,21 @@ set_facing("left", ghost="vita")
 speak("Done.", ghost="vita", voice=False)
 ```
 
+## Background watchers
+
+When work outlives the current turn and reports asynchronously (for example, waiting on a CI
+run and reporting the result), do not rely on the daemon to stop your watcher:
+
+1. Post the status first: `speak(text, sticky=True, voice=False, ghost=...)`.
+2. Spawn your watcher detached and subscribe it to the daemon's command socket
+   (`/tmp/medium_ghost_<instance>_cmd.sock`), reading newline-delimited JSON events.
+3. When the user clicks the bubble, the daemon emits `bubble_dismissed` with the ghost name
+   and the bubble text. Match your ghost, clean up, and exit.
+
+Medium will never kill your process; you own the watcher's lifecycle. Without a subscriber,
+the watcher runs until it finishes on its own (e.g. `gh run watch --exit-status` returns when
+the run ends). The user-gesture dismissal is a signal, not a service.
+
 ## Available MCP tools
 
 - `summon(name)`

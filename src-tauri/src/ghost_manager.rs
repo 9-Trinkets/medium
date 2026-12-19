@@ -1,34 +1,11 @@
+use crate::ghost_windows::{self, bubble_label, sprite_label};
 use crate::logging;
 use crate::protocol::{Command, Event, RoutedCommand, TtsSettings};
 use crate::tts;
 use crate::{BubbleMessage, BubbleStore};
-use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::time::Instant;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
-
-const BUILTIN_VITA_MANIFEST: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../src/assets/ghosts/vita/ghost.toml"
-));
-
-#[derive(Deserialize)]
-struct BuiltinGhostManifest {
-    sprite: BuiltinSpriteSection,
-}
-
-#[derive(Deserialize)]
-struct BuiltinSpriteSection {
-    frame_width: u32,
-    frame_height: u32,
-    #[serde(default = "default_builtin_scale")]
-    scale: f64,
-}
-
-fn default_builtin_scale() -> f64 {
-    1.0
-}
 
 pub struct GhostManager {
     active_ghost: String,
@@ -83,39 +60,32 @@ impl GhostManager {
             Command::Speak {
                 text,
                 voice,
+                sticky,
             } => {
                 logging::info(format!(
-                    "Speaking as {} (voice={})",
+                    "Speaking as {} (voice={}, sticky={})",
                     ghost,
-                    voice.unwrap_or(true)
+                    voice.unwrap_or(true),
+                    sticky
                 ));
-                self.deliver_speech(app_handle, &ghost, text.clone(), voice.unwrap_or(true));
+                self.deliver_speech(
+                    app_handle,
+                    &ghost,
+                    text.clone(),
+                    voice.unwrap_or(true),
+                    *sticky,
+                );
                 return;
             }
+            // SetFacing, Idle and Stop need no bespoke handling beyond a log
+            // line: they fall through to the generic forward below, which
+            // serializes `command` itself (via Command's own Serialize impl)
+            // rather than hand-building JSON that could drift from it.
             Command::SetFacing { direction } => {
                 logging::info(format!("Setting {} facing {}", ghost, direction));
-                app_handle
-                    .emit_to(
-                        sprite_label(&ghost),
-                        "ipc-command",
-                        serde_json::json!({
-                            "type": "set_facing",
-                            "direction": direction
-                        }),
-                    )
-                    .ok();
             }
             Command::Idle | Command::Stop => {
                 logging::info(format!("Idling {}", ghost));
-                app_handle
-                    .emit_to(
-                        sprite_label(&ghost),
-                        "ipc-command",
-                        serde_json::json!({
-                            "type": "idle"
-                        }),
-                    )
-                    .ok();
             }
             Command::Close => {
                 logging::info(format!("Closing ghost {}", ghost));
@@ -145,54 +115,55 @@ impl GhostManager {
                     }
                 }
             }
-            Command::Input { .. }
-            | Command::PlayAnimation { .. }
-            | Command::Ping
-            | Command::Status => {
-                if matches!(command, Command::Ping) {
-                    let _ = self.evt_tx.send(Event::Pong);
-                } else if matches!(command, Command::Status) {
-                    let evt = Event::Status {
-                        active_ghost: self.active_ghost.clone(),
-                        known_ghosts: self.known_ghosts.iter().cloned().collect(),
-                    };
-                    let _ = self.evt_tx.send(evt);
-                    return;
-                } else if let Command::PlayAnimation { name, loop_anim } = &command {
-                    logging::info(format!(
-                        "Playing animation {} for {} (loop={})",
-                        name, ghost, loop_anim
-                    ));
-                }
+            Command::Ping => {
+                let _ = self.evt_tx.send(Event::Pong);
             }
+            Command::Status => {
+                let evt = Event::Status {
+                    active_ghost: self.active_ghost.clone(),
+                    known_ghosts: self.known_ghosts.iter().cloned().collect(),
+                };
+                let _ = self.evt_tx.send(evt);
+                return;
+            }
+            Command::PlayAnimation { name, loop_anim } => {
+                logging::info(format!(
+                    "Playing animation {} for {} (loop={})",
+                    name, ghost, loop_anim
+                ));
+            }
+            // Forwarded to the sprite window as-is by the fallthrough below.
+            Command::Input { .. } => {}
         }
 
         app_handle
             .emit_to(sprite_label(&ghost), "ipc-command", &command)
-            .unwrap();
+            .ok();
     }
 
-    fn deliver_speech(&self, app_handle: &AppHandle, ghost_name: &str, text: String, voice: bool) {
-        let bubble_text = text.clone();
+    fn deliver_speech(
+        &self,
+        app_handle: &AppHandle,
+        ghost_name: &str,
+        text: String,
+        voice: bool,
+        sticky: bool,
+    ) {
+        let message = BubbleMessage::new(text.clone(), sticky);
+        let payload = message.to_bubble_update_payload();
         if let Ok(mut bubble_store) = self.bubble_store.lock() {
-            bubble_store.insert(
-                ghost_name.to_string(),
-                BubbleMessage {
-                    text: bubble_text.clone(),
-                    updated_at: Instant::now(),
-                },
-            );
+            bubble_store.insert(ghost_name.to_string(), message);
         }
 
         app_handle
-            .emit_to(
-                bubble_label(ghost_name),
-                "update-bubble",
-                serde_json::json!({
-                    "text": bubble_text
-                }),
-            )
+            .emit_to(bubble_label(ghost_name), "update-bubble", payload)
             .ok();
+
+        if let Some(bubble_window) = app_handle.get_webview_window(&bubble_label(ghost_name)) {
+            // Sticky bubbles must accept clicks (to be dismissed); normal
+            // bubbles stay click-through so they never steal focus.
+            let _ = bubble_window.set_ignore_cursor_events(!sticky);
+        }
 
         if voice {
             let tts_settings = Self::tts_settings_for(ghost_name);
@@ -205,51 +176,6 @@ impl GhostManager {
                 }
             });
         }
-
-        app_handle
-            .emit_to(
-                sprite_label(ghost_name),
-                "ipc-command",
-                serde_json::json!({
-                    "type": "speak",
-                    "text": text
-                }),
-            )
-            .ok();
-    }
-
-    fn get_ghost_window_size(&self, ghost_name: &str) -> (f64, f64) {
-        // Try to load the ghost manifest from the preview path first (for custom ghosts)
-        if let Ok(preview_path) = std::env::var("MEDIUM_PREVIEW_GHOST_PATH") {
-            if let Ok(manifest) = crate::manifest::GhostManifest::load_and_validate(
-                std::path::Path::new(&preview_path),
-            ) {
-                return scaled_window_size(
-                    manifest.sprite.frame_width,
-                    manifest.sprite.frame_height,
-                    manifest.sprite.scale,
-                );
-            }
-        }
-
-        // Try to load from configured ghosts directory
-        if let Ok(ghosts_dir) = crate::config::ghosts_dir() {
-            let ghost_path = ghosts_dir.join(ghost_name);
-            if let Ok(manifest) = crate::manifest::GhostManifest::load_and_validate(&ghost_path) {
-                return scaled_window_size(
-                    manifest.sprite.frame_width,
-                    manifest.sprite.frame_height,
-                    manifest.sprite.scale,
-                );
-            }
-        }
-
-        if let Some(size) = builtin_ghost_window_size(ghost_name) {
-            return size;
-        }
-
-        // Fall back to a simple 1x default when no manifest is available.
-        (240.0, 260.0)
     }
 
     pub fn active_ghost(&self) -> &str {
@@ -309,82 +235,7 @@ impl GhostManager {
     }
 
     fn create_ghost_windows(&self, app_handle: &AppHandle, ghost_name: &str) {
-        let ghost_index = self
-            .ghost_order
-            .iter()
-            .position(|name| name == ghost_name)
-            .unwrap_or(0);
-        let (x, y) = ghost_layout(ghost_index);
-        let sprite_label = sprite_label(ghost_name);
-        let bubble_label = bubble_label(ghost_name);
-        let title = title_case(ghost_name);
-
-        // Try to determine window size from ghost manifest
-        let (window_width, window_height) = self.get_ghost_window_size(ghost_name);
-
-        let sprite = WebviewWindowBuilder::new(
-            app_handle,
-            sprite_label.clone(),
-            WebviewUrl::App("index.html".into()),
-        )
-        .title(&title)
-        .inner_size(window_width, window_height)
-        .position(x, y)
-        .transparent(true)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .resizable(false)
-        .focused(false)
-        .build();
-
-        if let Err(err) = sprite {
-            logging::error(format!(
-                "Failed to create sprite window for {}: {}",
-                ghost_name, err
-            ));
-            eprintln!("Failed to create sprite window for {ghost_name}: {err}");
-            return;
-        }
-
-        let bubble = WebviewWindowBuilder::new(
-            app_handle,
-            bubble_label.clone(),
-            WebviewUrl::App("index.html".into()),
-        )
-        .title(format!("{title} Bubble"))
-        .inner_size(400.0, 240.0)
-        .position(x - 80.0, y - 240.0)
-        .transparent(true)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .resizable(false)
-        .focused(false)
-        .build();
-
-        if let Ok(bubble) = bubble {
-            let _ = bubble.set_focusable(false);
-            let _ = bubble.set_ignore_cursor_events(true);
-        }
-
-        let emit_handle = app_handle.clone();
-        let ghost_name = ghost_name.to_string();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-            emit_handle
-                .emit_to(
-                    sprite_label,
-                    "ipc-command",
-                    serde_json::json!({
-                        "type": "switch_ghost",
-                        "name": ghost_name
-                    }),
-                )
-                .ok();
-        });
+        ghost_windows::create_ghost_windows(app_handle, ghost_name, &self.ghost_order);
     }
 
     fn tts_settings_for(ghost_name: &str) -> Option<TtsSettings> {
@@ -406,54 +257,8 @@ impl GhostManager {
     }
 }
 
-fn sprite_label(ghost_name: &str) -> String {
-    format!("ghost-{ghost_name}")
-}
-
-fn bubble_label(ghost_name: &str) -> String {
-    format!("bubble-{ghost_name}")
-}
-
-fn scaled_window_size(frame_width: u32, frame_height: u32, scale: f64) -> (f64, f64) {
-    const SPRITE_WINDOW_VERTICAL_PADDING: f64 = 64.0;
-
-    let width = frame_width as f64 * scale;
-    let height = (frame_height as f64 * scale) + SPRITE_WINDOW_VERTICAL_PADDING;
-    (width, height)
-}
-
-fn builtin_ghost_window_size(ghost_name: &str) -> Option<(f64, f64)> {
-    let raw_manifest = match ghost_name {
-        "vita" => BUILTIN_VITA_MANIFEST,
-        _ => return None,
-    };
-
-    let manifest: BuiltinGhostManifest = toml::from_str(raw_manifest).ok()?;
-    Some(scaled_window_size(
-        manifest.sprite.frame_width,
-        manifest.sprite.frame_height,
-        manifest.sprite.scale,
-    ))
-}
-
-fn title_case(name: &str) -> String {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-        None => "Ghost".to_string(),
-    }
-}
-
-fn ghost_layout(index: usize) -> (f64, f64) {
-    let column = (index % 2) as f64;
-    let row = (index / 2) as f64;
-    let x = 600.0 + (column * 350.0);
-    let y = 400.0 + (row * 400.0);
-    (x, y)
-}
-
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     use super::*;
 
     #[test]
@@ -508,17 +313,5 @@ mod tests {
                 "warrior".to_string()
             ]
         );
-    }
-
-    #[test]
-    fn generates_window_labels() {
-        assert_eq!(sprite_label("pawn"), "ghost-pawn");
-        assert_eq!(bubble_label("archer"), "bubble-archer");
-        assert_eq!(title_case("warrior"), "Warrior");
-    }
-
-    #[test]
-    fn sizes_builtin_vita_from_embedded_manifest() {
-        assert_eq!(builtin_ghost_window_size("vita"), Some((96.0, 160.0)));
     }
 }

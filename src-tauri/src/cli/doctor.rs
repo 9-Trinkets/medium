@@ -228,7 +228,7 @@ fn inspect_mcp_config(path: &Path) -> Result<McpStatus> {
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::{inspect_mcp_config, McpStatus};
     use anyhow::Result;
     use std::fs;

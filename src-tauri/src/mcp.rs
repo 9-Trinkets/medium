@@ -1,7 +1,6 @@
-use crate::ipc::{get_socket_paths, DEFAULT_DAEMON_INSTANCE};
-use crate::protocol::{Command, RoutedCommand};
-use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use crate::daemon_client::send_command;
+use crate::protocol::Command;
+use anyhow::Result;
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResult, Content, ErrorCode, Implementation,
@@ -14,12 +13,6 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::future::Future;
-use std::fs::{self, OpenOptions};
-use std::path::Path;
-use std::process::{Command as StdCommand, Stdio};
-use std::time::Duration;
-use tokio::net::UnixStream;
-use tokio_util::codec::{Framed, LinesCodec};
 
 pub struct MediumMcpServer {
     pub default_ghost: String,
@@ -43,7 +36,6 @@ impl MediumMcpServer {
         server.waiting().await?;
         Ok(())
     }
-
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -68,6 +60,9 @@ struct SpeakArgs {
     /// Whether voice output is enabled; false keeps the speech bubble without TTS
     #[serde(default)]
     voice: Option<bool>,
+    /// If true, the speech bubble stays open until clicked instead of auto-hiding
+    #[serde(default)]
+    sticky: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -101,6 +96,9 @@ impl ServerHandler for MediumMcpServer {
         InitializeResult::new(capabilities).with_server_info(Implementation::new("medium", "0.1.0"))
     }
 
+    // Can't be `async fn`: the trait requires `impl Future + MaybeSendFuture + '_`
+    // signatures, which `async fn` cannot spell.
+    #[allow(clippy::manual_async_fn)]
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -186,6 +184,7 @@ impl ServerHandler for MediumMcpServer {
                         Command::Speak {
                             text: args.text,
                             voice: args.voice,
+                            sticky: args.sticky,
                         },
                     )
                     .await
@@ -247,106 +246,13 @@ impl ServerHandler for MediumMcpServer {
     }
 }
 
-async fn send_command(ghost_name: &str, cmd: Command) -> Result<String> {
-    let (cmd_path, _) = get_socket_paths(DEFAULT_DAEMON_INSTANCE);
-    match send_command_once(&cmd_path, ghost_name, cmd.clone()).await {
-        Ok(()) => {}
-        Err(first_error) => {
-            ensure_daemon_running().await?;
-            send_command_once(&cmd_path, ghost_name, cmd)
-                .await
-                .with_context(|| format!("Failed after daemon recovery attempt: {}", first_error))?;
-        }
-    }
-
-    Ok("Success".to_string())
-}
-
-async fn send_command_once(cmd_path: &Path, ghost_name: &str, cmd: Command) -> Result<()> {
-    let stream = UnixStream::connect(cmd_path)
-        .await
-        .with_context(|| format!("Could not connect to Medium daemon at {:?}", cmd_path))?;
-
-    let mut framed = Framed::new(stream, LinesCodec::new());
-    let line = serde_json::to_string(&RoutedCommand {
-        ghost: ghost_name.to_string(),
-        command: cmd,
-    })?;
-    framed.send(line).await?;
-    Ok(())
-}
-
-async fn daemon_socket_is_responsive(cmd_path: &Path) -> bool {
-    if !cmd_path.exists() {
-        return false;
-    }
-
-    let stream = match UnixStream::connect(cmd_path).await {
-        Ok(stream) => stream,
-        Err(_) => return false,
-    };
-
-    let mut framed = Framed::new(stream, LinesCodec::new());
-    let status = match serde_json::to_string(&RoutedCommand {
-        ghost: "default".to_string(),
-        command: Command::Status,
-    }) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-
-    if framed.send(status).await.is_err() {
-        return false;
-    }
-
-    matches!(
-        tokio::time::timeout(Duration::from_millis(800), framed.next()).await,
-        Ok(Some(Ok(_)))
-    )
-}
-
-async fn ensure_daemon_running() -> Result<()> {
-    let (cmd_path, _) = get_socket_paths(DEFAULT_DAEMON_INSTANCE);
-    if daemon_socket_is_responsive(&cmd_path).await {
-        return Ok(());
-    }
-
-    if cmd_path.exists() {
-        let _ = fs::remove_file(&cmd_path);
-    }
-
-    let exe_path = std::env::current_exe()?;
-    let log_path = crate::config::log_file_path()?;
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .context("Could not open daemon log file")?;
-
-    StdCommand::new(exe_path)
-        .arg("daemon")
-        .stdout(Stdio::from(log_file.try_clone()?))
-        .stderr(Stdio::from(log_file))
-        .spawn()
-        .context("Failed to spawn Medium daemon")?;
-
-    for _ in 0..10 {
-        if daemon_socket_is_responsive(&cmd_path).await {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    anyhow::bail!("Medium daemon failed to become responsive within timeout.")
-}
-
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::*;
+    use crate::daemon_client::test_lock;
+    use crate::ipc::{get_socket_paths, DEFAULT_DAEMON_INSTANCE};
+    use crate::protocol::RoutedCommand;
+    use anyhow::Context;
     use futures::StreamExt;
     use futures_util::SinkExt;
     use rmcp::model::{
@@ -354,17 +260,12 @@ mod tests {
     };
     use rmcp::service::RxJsonRpcMessage;
     use serde_json::json;
-    use std::sync::{Mutex, OnceLock};
     use tokio::net::UnixListener;
-
-    fn test_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
+    use tokio_util::codec::{Framed, LinesCodec};
 
     #[tokio::test]
     async fn test_summon_tool_to_ipc() -> Result<()> {
-        let _guard = test_lock().lock().unwrap();
+        let _guard = test_lock().lock().await;
         let (cmd_path, _) = get_socket_paths(DEFAULT_DAEMON_INSTANCE);
         // Remove existing socket if any from previous runs
         if cmd_path.exists() {
@@ -437,7 +338,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_speak_tool_forwards_voice_flag_to_ipc() -> Result<()> {
-        let _guard = test_lock().lock().unwrap();
+        let _guard = test_lock().lock().await;
         let (cmd_path, _) = get_socket_paths(DEFAULT_DAEMON_INSTANCE);
         if cmd_path.exists() {
             let _ = std::fs::remove_file(&cmd_path);
@@ -478,6 +379,7 @@ mod tests {
         args_map.insert("text".to_string(), json!("Quiet bubble only"));
         args_map.insert("ghost".to_string(), json!("archer"));
         args_map.insert("voice".to_string(), json!(false));
+        args_map.insert("sticky".to_string(), json!(true));
         call_params.arguments = Some(args_map);
 
         let request = RxJsonRpcMessage::<RoleServer>::Request(JsonRpcRequest::new(
@@ -497,56 +399,15 @@ mod tests {
             Command::Speak {
                 text,
                 voice,
+                sticky,
             } => {
                 assert_eq!(text, "Quiet bubble only");
                 assert_eq!(voice, Some(false));
+                assert!(sticky, "sticky arg should have been forwarded to IPC");
             }
             _ => panic!("Expected Speak command"),
         }
 
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_daemon_socket_is_responsive_false_when_socket_missing() -> Result<()> {
-        let _guard = test_lock().lock().unwrap();
-        let (cmd_path, _) = get_socket_paths(DEFAULT_DAEMON_INSTANCE);
-        if cmd_path.exists() {
-            let _ = std::fs::remove_file(&cmd_path);
-        }
-
-        assert!(!daemon_socket_is_responsive(&cmd_path).await);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_daemon_socket_is_responsive_true_for_status_reply() -> Result<()> {
-        let _guard = test_lock().lock().unwrap();
-        let (cmd_path, _) = get_socket_paths(DEFAULT_DAEMON_INSTANCE);
-        if cmd_path.exists() {
-            let _ = std::fs::remove_file(&cmd_path);
-        }
-        let listener = UnixListener::bind(&cmd_path)?;
-
-        tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                let mut framed = Framed::new(stream, LinesCodec::new());
-                if let Some(Ok(_line)) = framed.next().await {
-                    let _ = framed
-                        .send(
-                            serde_json::json!({
-                                "type": "status",
-                                "active_ghost": "vita",
-                                "known_ghosts": ["vita"]
-                            })
-                            .to_string(),
-                        )
-                        .await;
-                }
-            }
-        });
-
-        assert!(daemon_socket_is_responsive(&cmd_path).await);
         Ok(())
     }
 }

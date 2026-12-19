@@ -66,8 +66,8 @@ fn load_config_value() -> Result<Value> {
 
     let content = fs::read_to_string(&resolved.path)
         .with_context(|| format!("Failed to read {}", resolved.path.display()))?;
-    Ok(toml::from_str(&content)
-        .with_context(|| format!("Failed to parse {}", resolved.path.display()))?)
+    toml::from_str(&content)
+        .with_context(|| format!("Failed to parse {}", resolved.path.display()))
 }
 
 fn parse_scalar(input: &str) -> Value {
@@ -137,7 +137,7 @@ fn render_value(value: &Value) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     use super::{get_value, parse_scalar, set_value};
     use toml::Value;
 

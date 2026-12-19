@@ -38,7 +38,7 @@ fn active_log_path() -> Result<PathBuf> {
 
     #[cfg(test)]
     {
-        return Ok(env::temp_dir().join("medium-test-daemon.log"));
+        Ok(env::temp_dir().join("medium-test-daemon.log"))
     }
 
     #[cfg(not(test))]
@@ -50,9 +50,9 @@ fn active_log_path() -> Result<PathBuf> {
 fn timestamp() -> String {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => format!(
-            "{}.{}",
+            "{}.{:03}",
             duration.as_secs(),
-            format!("{:03}", duration.subsec_millis())
+            duration.subsec_millis()
         ),
         Err(_) => "0.000".to_string(),
     }

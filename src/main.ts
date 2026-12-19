@@ -233,22 +233,26 @@ window.addEventListener('DOMContentLoaded', async () => {
       await invoke('sync_bubble', { ghostName, mainX: pos.x, mainY: pos.y });
   }
 
-  async function showBubble(text: string) {
+  async function showBubble(text: string, sticky = false) {
     if (isSpriteWindow) {
         const bubbleWin = await WebviewWindow.getByLabel(bubbleLabel);
         if (bubbleWin) {
             await syncBubblePosition();
-              await tauriWindow.emitTo(bubbleLabel, 'update-bubble', { text });
+              await tauriWindow.emitTo(bubbleLabel, 'update-bubble', { text, sticky });
             }
        } else {
           // In the bubble window
           if (bubble && bubbleContent) {
               bubbleContent.textContent = text;
               bubble.classList.remove('hidden');
+              bubble.classList.toggle('sticky', sticky);
               if (bubbleTimeout) clearTimeout(bubbleTimeout);
-              bubbleTimeout = window.setTimeout(() => {
-                  bubble.classList.add('hidden');
-              }, 5000);
+              bubbleTimeout = null;
+              if (!sticky) {
+                bubbleTimeout = window.setTimeout(() => {
+                    bubble.classList.add('hidden');
+                }, 5000);
+              }
           }
       }
     }
@@ -256,13 +260,29 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (isBubbleWindow) {
         tauriWindow.listen('update-bubble', (event: any) => {
             console.log('Bubble received text:', event.payload.text);
-            showBubble(event.payload.text);
+            showBubble(event.payload.text, !!event.payload.sticky);
             if (bubble) bubble.classList.remove('hidden');
         });
 
-        const initialBubble = await invoke<string | null>('get_bubble_text', { ghostName });
+        // Click a sticky bubble to dismiss it once you've seen it.
+        if (bubble) {
+          bubble.addEventListener('click', () => {
+            if (bubble.classList.contains('sticky')) {
+              if (bubbleTimeout) clearTimeout(bubbleTimeout);
+              bubbleTimeout = null;
+              bubble.classList.remove('sticky');
+              bubble.classList.add('hidden');
+              void invoke('dismiss_bubble', { ghostName });
+            }
+          });
+        }
+
+        const initialBubble = await invoke<{ text: string; sticky: boolean } | null>(
+          'get_bubble_text',
+          { ghostName },
+        );
         if (initialBubble) {
-          await showBubble(initialBubble);
+          await showBubble(initialBubble.text, !!initialBubble.sticky);
         }
     }
 
@@ -313,7 +333,7 @@ window.addEventListener('DOMContentLoaded', async () => {
               break;
             case 'speak':
             case 'bubble':
-              showBubble(cmd.text);
+              showBubble(cmd.text, !!cmd.sticky);
               break;
             case 'set_facing':
               if (engine) {

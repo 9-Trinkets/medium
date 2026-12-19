@@ -44,6 +44,8 @@ pub enum Command {
         text: String,
         #[serde(default)]
         voice: Option<bool>,
+        #[serde(default)]
+        sticky: bool,
     },
     Idle,
     Ping,
@@ -91,5 +93,13 @@ pub enum Event {
     Status {
         active_ghost: String,
         known_ghosts: Vec<String>,
+    },
+    /// Emitted when the user clicks a sticky speech bubble to dismiss it.
+    /// `text` is the bubble text the user acknowledged; `ghost` identifies
+    /// the ghost whose bubble was dismissed. Subscribers (e.g. background
+    /// watcher processes) use this to clean up whatever they were waiting on.
+    BubbleDismissed {
+        ghost: String,
+        text: String,
     },
 }

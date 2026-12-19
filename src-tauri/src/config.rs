@@ -185,7 +185,7 @@ fn has_non_empty_value(value: &Option<String>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::*;
     use std::sync::Mutex;
     use tempfile::tempdir;

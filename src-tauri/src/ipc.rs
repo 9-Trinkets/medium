@@ -1,3 +1,4 @@
+use crate::daemon_client::daemon_socket_is_responsive;
 use crate::logging;
 use crate::protocol::{Event, RoutedCommand};
 use anyhow::Result;
@@ -30,11 +31,35 @@ impl IpcServer {
         command_tx: mpsc::Sender<RoutedCommand>,
         event_rx: broadcast::Receiver<Event>,
     ) -> Result<()> {
-        if self.path.exists() {
+        if self.path.exists() && !daemon_socket_is_responsive(&self.path).await {
+            // Stale socket left behind by a daemon that didn't clean up on
+            // exit. Only unlink when nothing is actually serving it — a live
+            // daemon's socket must never be unlinked, or it would be orphaned
+            // while still running and a duplicate would take over the path.
             tokio::fs::remove_file(&self.path).await?;
         }
 
-        let listener = UnixListener::bind(&self.path)?;
+        let listener = match UnixListener::bind(&self.path) {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if daemon_socket_is_responsive(&self.path).await {
+                    // Another daemon is live on this socket. Stepping aside
+                    // instead of stealing the path is what prevents duplicate
+                    // `medium daemon` processes. Exit cleanly.
+                    logging::info(format!(
+                        "Another Medium daemon is already serving {:?}; exiting.",
+                        self.path
+                    ));
+                    return Ok(());
+                }
+                // The inode's owner isn't responding (crashed daemon).
+                // Clear it and claim the path.
+                tokio::fs::remove_file(&self.path).await?;
+                UnixListener::bind(&self.path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+
         logging::info(format!("IPC server listening on {:?}", self.path));
         println!("IPC Server listening on {:?}", self.path);
 
@@ -90,7 +115,7 @@ async fn handle_connection(
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::*;
     use crate::protocol::Command;
     use tempfile::tempdir;

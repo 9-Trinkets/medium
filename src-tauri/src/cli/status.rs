@@ -91,7 +91,7 @@ fn format_ghosts(active_ghost: &str, known_ghosts: Vec<String>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     use super::format_ghosts;
 
     #[test]

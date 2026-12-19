@@ -32,6 +32,35 @@ This script:
 5. starts the daemon again
 6. prints `medium status`
 
+### Debugging the sprite/bubble webviews
+
+Build (or `cargo install --path .`) with `--features devtools` to enable
+right-click "Inspect Element" and the devtools keyboard shortcut in every
+window. Without it, the only way to see what's actually in the DOM or what an
+event payload actually contained is screenshotting the window or temporarily
+hacking debug text into it — both of which cost real time chasing bugs in the
+sprite/bubble layer.
+
+### Unit vs. integration tests
+
+Every source file's `#[cfg(test)]` module is named either `unit_tests` (pure
+logic, no real I/O — safe to run on every keystroke) or `integration_tests`
+(binds a real Unix socket, writes real files, or shells out to a real
+subprocess — slower, and exercises a full round-trip rather than one
+function). Nothing mixes both in one file; where a file needed both it
+would get two submodules instead of a rename.
+
+Run just one tier by name substring:
+
+```bash
+cargo test --lib --bins unit_tests          # fast, no I/O
+cargo test --lib --bins integration_tests   # slower, real sockets/files/subprocesses
+```
+
+New tests should follow this naming so the split stays meaningful — a test
+that binds a socket or writes to a tempdir belongs in `integration_tests`
+even if it lives in a file that's mostly unit tests otherwise.
+
 ## Key implementation files
 
 **Frontend:**

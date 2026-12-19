@@ -120,7 +120,7 @@ fn merge_integration(tool: IntegrationTool, mut config: Value, ghost: &str) -> V
 }
 
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     use super::{merge_integration, IntegrationTool};
     use serde_json::json;
 

@@ -1,5 +1,7 @@
 pub mod config;
+pub mod daemon_client;
 pub mod ghost_manager;
+pub mod ghost_windows;
 pub mod ipc;
 pub mod logging;
 pub mod manifest;
@@ -21,10 +23,73 @@ const BUBBLE_TTL: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct BubbleMessage {
     pub text: String,
+    pub sticky: bool,
     pub updated_at: Instant,
 }
 
+impl BubbleMessage {
+    /// The single source of truth for what a "speak" delivery both stores
+    /// and broadcasts. Building the stored message and the emitted event
+    /// payload from the same value makes it structurally impossible for
+    /// them to disagree on `sticky` (see the duplicate-emit bug this fixed).
+    pub fn new(text: String, sticky: bool) -> Self {
+        Self {
+            text,
+            sticky,
+            updated_at: Instant::now(),
+        }
+    }
+
+    pub fn to_bubble_update_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "text": self.text,
+            "sticky": self.sticky
+        })
+    }
+}
+
 pub type BubbleStore = Arc<Mutex<HashMap<String, BubbleMessage>>>;
+
+#[cfg(test)]
+mod bubble_message_tests {
+    use super::*;
+
+    #[test]
+    fn payload_sticky_always_matches_stored_sticky() {
+        for sticky in [true, false] {
+            let message = BubbleMessage::new("hello".to_string(), sticky);
+            let payload = message.to_bubble_update_payload();
+            assert_eq!(payload["sticky"], sticky);
+            assert_eq!(payload["text"], "hello");
+        }
+    }
+
+    #[test]
+    fn dismiss_returns_text_and_clears_sticky() {
+        let store: BubbleStore = Arc::new(Mutex::new(HashMap::new()));
+        store.lock().unwrap().insert(
+            "vita".to_string(),
+            BubbleMessage::new("CI failed.".to_string(), true),
+        );
+
+        let text = dismiss_bubble_in_store(&store, "vita").expect("message should exist");
+        assert_eq!(text, "CI failed.");
+        let store_guard = store.lock().unwrap();
+        let stored = store_guard.get("vita").expect("still stored");
+        assert!(!stored.sticky, "dismissed bubble must no longer be sticky");
+    }
+
+    #[test]
+    fn dismiss_returns_none_for_unknown_ghost() {
+        let store: BubbleStore = Arc::new(Mutex::new(HashMap::new()));
+        store.lock().unwrap().insert(
+            "vita".to_string(),
+            BubbleMessage::new("hello".to_string(), true),
+        );
+
+        assert!(dismiss_bubble_in_store(&store, "archer").is_none());
+    }
+}
 
 // Ghost listing functionality
 use serde::Serialize;
@@ -108,12 +173,52 @@ fn sync_bubble(ghost_name: String, main_x: i32, main_y: i32, app_handle: tauri::
 }
 
 #[tauri::command]
-fn get_bubble_text(ghost_name: String, bubble_store: State<'_, BubbleStore>) -> Option<String> {
+fn get_bubble_text(
+    ghost_name: String,
+    bubble_store: State<'_, BubbleStore>,
+) -> Option<serde_json::Value> {
     let mut bubble_store = bubble_store.lock().ok()?;
     bubble_store.retain(|_, message| message.updated_at.elapsed() <= BUBBLE_TTL);
     bubble_store
         .get(&ghost_name)
-        .map(|message| message.text.clone())
+        .map(BubbleMessage::to_bubble_update_payload)
+}
+
+#[tauri::command]
+fn dismiss_bubble(
+    ghost_name: String,
+    bubble_store: State<'_, BubbleStore>,
+    app_handle: tauri::AppHandle,
+    evt_tx: State<'_, broadcast::Sender<Event>>,
+) {
+    // Clear sticky state and grab the acknowledged text so subscribers can
+    // correlate the dismissal with the message they posted. Emitted before
+    // the click-through flip so a watcher reacting to the event sees the
+    // bubble as already dismissed.
+    if let Some(text) = dismiss_bubble_in_store(&bubble_store, &ghost_name) {
+        let _ = evt_tx.send(Event::BubbleDismissed {
+            ghost: ghost_name.clone(),
+            text,
+        });
+    }
+
+    let bubble_label = format!("bubble-{ghost_name}");
+    if let Some(bubble) = app_handle.get_webview_window(&bubble_label) {
+        // Restore click-through (see the comment on this same call in
+        // ghost_manager::create_ghost_windows for why it exists at all).
+        let _ = bubble.set_ignore_cursor_events(true);
+    }
+}
+
+/// Mark the ghost's bubble as dismissed and return the acknowledged text.
+/// Returns `None` when the bubble store has no message for the ghost (in
+/// which case there is nothing to react to, and no event is emitted).
+fn dismiss_bubble_in_store(bubble_store: &BubbleStore, ghost_name: &str) -> Option<String> {
+    let mut bubble_store = bubble_store.lock().ok()?;
+    bubble_store.get_mut(ghost_name).map(|message| {
+        message.sticky = false;
+        message.text.clone()
+    })
 }
 
 #[tauri::command]
@@ -250,6 +355,7 @@ pub fn run(ghost_name: String, instance_name: String) {
             move_window,
             sync_bubble,
             get_bubble_text,
+            dismiss_bubble,
             get_preview_ghost_path,
             load_ghost_from_path,
             load_ghost_from_name

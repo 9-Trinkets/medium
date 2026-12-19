@@ -305,7 +305,7 @@ fn path_within_base(base_path: &Path, candidate: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::GhostManifest;
     use anyhow::Result;
     use std::fs;
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn accepts_valid_manifest_with_flip_horizontal() -> Result<()> {
         let tmp = tempdir()?;
-        write_animation(tmp.path(), "resources/animations/idle.png")?;
+        write_idle_animation(tmp.path())?;
         write_manifest(
             tmp.path(),
             r#"
@@ -379,7 +379,7 @@ intent = "Oops."
     #[test]
     fn rejects_unknown_fields() -> Result<()> {
         let tmp = tempdir()?;
-        write_animation(tmp.path(), "resources/animations/idle.png")?;
+        write_idle_animation(tmp.path())?;
         write_manifest(
             tmp.path(),
             r#"
@@ -410,7 +410,7 @@ intent = "Stand by."
     #[test]
     fn rejects_duplicate_animation_names_and_zero_values() -> Result<()> {
         let tmp = tempdir()?;
-        write_animation(tmp.path(), "resources/animations/idle.png")?;
+        write_idle_animation(tmp.path())?;
         write_animation(tmp.path(), "resources/animations/run.png")?;
         write_manifest(
             tmp.path(),
@@ -526,5 +526,11 @@ intent = "Stand by."
         }
         fs::write(path, b"placeholder")?;
         Ok(())
+    }
+
+    /// Every test whose manifest declares a valid `resources/animations/idle.png`
+    /// entry needs the file to actually exist on disk; this is that fixture.
+    fn write_idle_animation(base_path: &Path) -> Result<()> {
+        write_animation(base_path, "resources/animations/idle.png")
     }
 }

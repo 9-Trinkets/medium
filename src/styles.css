@@ -111,6 +111,22 @@ body.window-bubble #app {
   opacity: 0;
 }
 
+#speech-bubble.sticky {
+  pointer-events: auto;
+  cursor: pointer;
+  border: 3px solid #e63946;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.15), 0 0 8px rgba(230,57,70,0.7);
+}
+
+#speech-bubble.sticky .bubble-content::after {
+  content: "Click to dismiss";
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  color: #e63946;
+  font-style: italic;
+}
+
 .bubble-content {
   line-height: 1.4;
 }
